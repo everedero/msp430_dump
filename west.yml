@@ -1,14 +1,13 @@
 manifest:
   remotes:
-    - name: zephyrproject-rtos
-      url-base: https://github.com/zephyrproject-rtos
+    - name: eve-zephyr
+      url-base: https://github.com/everedero
+
   projects:
     - name: zephyr
-      remote: zephyrproject-rtos
-      revision: v4.5.0
+      remote: eve-zephyr
+      revision: 9e8c58f5d5866
       import:
         name-allowlist:
           - cmsis_6
           - hal_stm32
-  self:
-    path: sbw_dump

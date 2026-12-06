@@ -1,7 +1,7 @@
-# sbw_dump
+# msp430_sbw_dump
 
 Reads the flash of an MSP430 with the original CPU core (1xx/2xx/4xx, JTAG ID 0x89,
-e.g. MSP430G2xx) over Spy-Bi-Wire. It runs on a Nucleo-F756ZG under Zephyr v4.5.0 and prints
+e.g. MSP430G2xx) over Spy-Bi-Wire. It runs on a Nucleo-F756ZG under Zephyr v4.4 and prints
 the info memory (0x1000–0x10FF) and main flash (0xE000–0xFFFF) as Intel HEX on the
 ST-Link virtual COM port.
 
@@ -25,19 +25,20 @@ This is a read-only port of TI SLAU320 Replicator430: no erase, no write, and no
 
 ## Build and flash
 
-From the workspace root (`msp430_probe_ws/`):
+This app lives in the `zephyr_workspace` forest and builds against its shared Zephyr checkout
+(v4.4). To make it the active manifest: `west config manifest.path msp430_sbw_dump && west update`.
+Building does not require switching manifests. From the workspace root:
 
 ```bash
-west init -l sbw_dump && west update        # once
 source ~/zephyrproject/.venv/bin/activate
-ZEPHYR_BASE=$PWD/zephyr west build -b nucleo_f756zg sbw_dump \
+ZEPHYR_BASE=$PWD/zephyr west build -p -b nucleo_f756zg msp430_sbw_dump \
     -- -DPython3_EXECUTABLE=$VIRTUAL_ENV/bin/python3
 west flash -r openocd                       # or the default runner, if STM32CubeProgrammer is installed
 ```
 
 ## Capture a dump
 
-The dump runs once at boot and takes about 45 s. Start capturing, then reset the Nucleo
+The dump runs once at boot and takes about 25 s. Start capturing, then reset the Nucleo
 (press its reset button, or reflash):
 
 ```bash
