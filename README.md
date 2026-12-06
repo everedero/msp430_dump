@@ -52,18 +52,15 @@ its HAL module in `west.yml`.
 
 ## Build and flash
 
-This app lives in the `zephyr_workspace` forest and builds against its shared Zephyr checkout
-(v4.4). To make it the active manifest: `west config manifest.path msp430_sbw_dump && west update`.
-Boards whose HAL is already checked out at the right revision (STM32, Atmel) build without switching. Others, e.g. nRF52 DK, need this manifest active so `west update` fetches the pinned HAL. From the workspace root (`-b nrf52dk/nrf52832` or `-b arduino_due` for the other boards):
+See Zephyr documentation to build the project.
 
+Example build:
 ```bash
-source ~/zephyrproject/.venv/bin/activate
-ZEPHYR_BASE=$PWD/zephyr west build -p -b nucleo_f756zg msp430_sbw_dump \
-    -- -DPython3_EXECUTABLE=$VIRTUAL_ENV/bin/python3
-west flash -r openocd   # Nucleo without STM32CubeProgrammer; plain `west flash` elsewhere
+west build -p -b nucleo_f756zg msp430_sbw_dump
+west flash
 ```
 
-## Capture a dump
+## Record the firmware dump
 
 The dump runs once at boot and takes about 25 s. Start capturing, then reset the probe board
 (press its reset button, or reflash):
@@ -82,7 +79,7 @@ keeps only the HEX records.
 
 - **`device ID 0x....`**: the value read at 0x0FF0. Compare it with the datasheet.
 - **`reset vector`**: it should point into main flash.
-- **Two dumps**: take two and `cmp` them. Any difference means marginal SBW timing.
+- **Two recordings**: take two and `cmp` them. Any difference means marginal SBW timing.
 - **Info segment A checksum** (2xx): the stored word at 0x10C0 plus the XOR of the words
   0x10C2–0x10FF should be 0.
 
@@ -97,7 +94,8 @@ Error messages:
 
 ## Tuning
 
-`CONFIG_SBW_HALF_PERIOD_NS` (default 1000, range 0–3000) is the delay in each SBWTCK phase. It is a busy loop calibrated against the cycle counter at start-up, because `k_busy_wait` costs several µs on some MCUs.
+`CONFIG_SBW_HALF_PERIOD_NS` (default 1000, range 0–3000) is the delay in each SBWTCK phase.
+It is a busy loop calibrated against the cycle counter at start-up, because `k_busy_wait` costs several µs on some MCUs.
 SBWTCK must never stay low longer than 7 µs, or the target leaves SBW mode. IRQs are locked
 across each low phase for this reason. Set it per board in `boards/<board>.conf`, or pass
 `-DCONFIG_SBW_HALF_PERIOD_NS=0` after `--`. Use 0 on slow MCUs, where GPIO calls alone take
