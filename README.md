@@ -113,8 +113,7 @@ To dump a part with more flash, extend `regions[]` in `src/main.c`.
 - Texas Instruments, *MSP430 Programming With the JTAG Interface* (SLAU320), and its
   Replicator430 reference firmware (original CPU core, 1xx/2xx/4xx). `src/jtag430.c` ports
   the read-only subset of `JTAGfunc430.c` and `LowLevelFunc430.c`: Spy-Bi-Wire entry, TAP
-  reset, fuse check, CPU halt and release, and word memory read. The TI copyright and
-  BSD-3-Clause notice are kept in the source.
+  reset, fuse check, CPU halt and release, and word memory read.
   <https://www.ti.com/lit/pdf/slau320>
 - ddcc/Replicator430: a GitHub copy of the TI Replicator430 sources, used as the code
   reference (commit `2d7ea0f`, 2018-03-10). <https://github.com/ddcc/Replicator430>
