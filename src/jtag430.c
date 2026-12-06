@@ -1,0 +1,376 @@
+/*
+ * Spy-Bi-Wire JTAG access to the original MSP430 CPU core (1xx/2xx/4xx, JTAG ID 0x89).
+ * Read-only subset ported from TI SLAU320 Replicator430 (JTAGfunc430.c / LowLevelFunc430.c,
+ * Copyright (C) 2016 Texas Instruments Incorporated, BSD-3-Clause) via ddcc/Replicator430.
+ */
+#include <errno.h>
+#include <zephyr/kernel.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/logging/log.h>
+#include "jtag430.h"
+
+LOG_MODULE_REGISTER(jtag430, LOG_LEVEL_INF);
+
+#define IR_CNTRL_SIG_16BIT   0xC8
+#define IR_CNTRL_SIG_CAPTURE 0x28
+#define IR_CNTRL_SIG_RELEASE 0xA8
+#define IR_DATA_16BIT        0x82
+#define IR_ADDR_16BIT        0xC1
+#define IR_ADDR_CAPTURE      0x21
+#define IR_DATA_TO_ADDR      0xA1
+#define IR_BYPASS            0xFF
+#define JTAG_ID              0x89
+#define MAX_ENTRY_TRY        7
+
+/* ponytail: busy loop, roughly 1 us per delay at 216 MHz. SBWTCK low must stay < 7 us;
+ * measure on a scope and tune with -DSBW_DELAY_LOOPS=n. */
+#ifndef SBW_DELAY_LOOPS
+#define SBW_DELAY_LOOPS 30
+#endif
+
+static const struct gpio_dt_spec tck = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), sbwtck_gpios);
+static const struct gpio_dt_spec tdio = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), sbwtdio_gpios);
+
+/* Last TCLK level (TCLK = TDI in Run-Test/Idle) */
+static bool tclk_saved = true;
+
+static inline void dly(void)
+{
+	for (volatile int i = SBW_DELAY_LOOPS; i; i--) {
+	}
+}
+
+static inline void tck_set(bool v)
+{
+	v ? gpio_port_set_bits_raw(tck.port, BIT(tck.pin))
+	  : gpio_port_clear_bits_raw(tck.port, BIT(tck.pin));
+}
+
+static inline void dio_set(bool v)
+{
+	v ? gpio_port_set_bits_raw(tdio.port, BIT(tdio.pin))
+	  : gpio_port_clear_bits_raw(tdio.port, BIT(tdio.pin));
+}
+
+/* One SBW slot driven by the probe. IRQs are locked only around the SBWTCK low phase:
+ * that is the phase with the 7 us limit, the high phase may be stretched freely. */
+static void slot(bool v)
+{
+	dio_set(v);
+	dly();
+	unsigned int key = irq_lock();
+
+	tck_set(0);
+	dly();
+	tck_set(1);
+	irq_unlock(key);
+}
+
+/* TMS-low slot that raises SBWTDIO during the low phase (enter TDI slot with TCLK high) */
+static void slot_tmsldh(void)
+{
+	dio_set(0);
+	dly();
+	unsigned int key = irq_lock();
+
+	tck_set(0);
+	dly();
+	dio_set(1);
+	tck_set(1);
+	irq_unlock(key);
+}
+
+/* TDO slot: the target drives SBWTDIO while SBWTCK is low */
+static bool slot_tdo(void)
+{
+	bool v;
+
+	gpio_pin_configure_dt(&tdio, GPIO_INPUT);
+	dly();
+	unsigned int key = irq_lock();
+
+	tck_set(0);
+	dly();
+	v = gpio_pin_get_raw(tdio.port, tdio.pin) > 0;
+	dly();
+	tck_set(1);
+	irq_unlock(key);
+	gpio_pin_configure_dt(&tdio, GPIO_OUTPUT); /* keeps the last written level */
+	return v;
+}
+
+/* One JTAG clock: TMS slot, TDI slot, TDO slot */
+static bool cyc(bool tms, bool tdi)
+{
+	slot(tms);
+	slot(tdi);
+	return slot_tdo();
+}
+
+static void set_tclk(bool v)
+{
+	tclk_saved ? slot_tmsldh() : slot(0);
+	slot(v);
+	slot_tdo();
+	tclk_saved = v;
+}
+
+static uint16_t shift(int bits, uint16_t data)
+{
+	uint16_t msb = 1U << (bits - 1);
+	uint16_t out = 0;
+
+	for (int i = bits; i > 0; i--) {
+		/* last bit requires TMS=1 */
+		out = (out << 1) | cyc(i == 1, (data & msb) != 0);
+		data <<= 1;
+	}
+	cyc(1, 1);          /* Update */
+	cyc(0, tclk_saved); /* Run-Test/Idle */
+	return out;
+}
+
+static uint16_t dr_shift16(uint16_t data)
+{
+	cyc(1, tclk_saved); /* Select DR-Scan */
+	cyc(0, 1);          /* Capture-DR */
+	cyc(0, 1);          /* Shift-DR */
+	return shift(16, data);
+}
+
+static uint16_t ir_shift(uint8_t instr)
+{
+	cyc(1, tclk_saved); /* Select DR-Scan */
+	cyc(1, 1);          /* Select IR-Scan */
+	cyc(0, 1);          /* Capture-IR */
+	cyc(0, 1);          /* Shift-IR */
+	return shift(8, instr);
+}
+
+/* Fuse check: TMS pulses in Run-Test/Idle, then back to Run-Test/Idle */
+static void fuse_check(void)
+{
+	cyc(1, 1);
+	cyc(0, 1);
+	cyc(1, 1);
+	cyc(0, 1);
+	cyc(1, 1);
+	cyc(1, 1);
+	cyc(0, 1);
+}
+
+static void reset_tap(void)
+{
+	for (int i = 0; i < 6; i++) {
+		cyc(1, 1);
+	}
+	cyc(0, 1); /* Test-Logic-Reset -> Run-Test/Idle */
+	fuse_check();
+}
+
+static void drive_pins(void)
+{
+	gpio_pin_configure_dt(&tdio, GPIO_OUTPUT_HIGH);
+	gpio_pin_configure_dt(&tck, GPIO_OUTPUT_LOW);
+}
+
+static void release_pins(void)
+{
+	gpio_pin_configure_dt(&tdio, GPIO_INPUT);
+	gpio_pin_configure_dt(&tck, GPIO_INPUT);
+}
+
+/* SBW entry sequence, RST (SBWTDIO) held high so the target keeps running */
+static void entry_sequence(void)
+{
+	tck_set(0);
+	k_msleep(4); /* reset TEST logic */
+	dio_set(1);
+	tck_set(1);
+	k_msleep(20); /* activate TEST logic */
+	k_busy_wait(60);
+
+	unsigned int key = irq_lock();
+
+	tck_set(0); /* TEST low for ~1 us selects SBW instead of 4-wire JTAG */
+	k_busy_wait(1);
+	tck_set(1);
+	irq_unlock(key);
+	k_busy_wait(60);
+	k_msleep(5);
+}
+
+static uint16_t start_jtag(void)
+{
+	drive_pins();
+	k_msleep(10);
+	entry_sequence();
+	tclk_saved = true;
+	reset_tap();
+	cyc(0, 1);
+	fuse_check();
+	return ir_shift(IR_BYPASS); /* the JTAG ID is shifted out with the instruction */
+}
+
+static void stop_jtag(void)
+{
+	release_pins();
+	k_msleep(10);
+}
+
+static bool set_instr_fetch(void)
+{
+	ir_shift(IR_CNTRL_SIG_CAPTURE);
+	for (int i = 0; i < 50; i++) {
+		if (dr_shift16(0x0000) & 0x0080) {
+			return true;
+		}
+		set_tclk(0);
+		set_tclk(1);
+	}
+	return false;
+}
+
+static void halt_cpu(void)
+{
+	if (!set_instr_fetch()) {
+		LOG_WRN("CPU did not reach instruction fetch");
+	}
+	ir_shift(IR_DATA_16BIT);
+	dr_shift16(0x3FFF); /* JMP $ */
+	set_tclk(0);
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2409); /* set JTAG_HALT */
+	set_tclk(1);
+}
+
+static void release_cpu(void)
+{
+	set_tclk(0);
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2401); /* clear JTAG_HALT */
+	ir_shift(IR_ADDR_CAPTURE);
+	set_tclk(1);
+}
+
+static void write_word(uint16_t addr, uint16_t data)
+{
+	halt_cpu();
+	set_tclk(0);
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2408); /* word write */
+	ir_shift(IR_ADDR_16BIT);
+	dr_shift16(addr);
+	ir_shift(IR_DATA_TO_ADDR);
+	dr_shift16(data);
+	set_tclk(1);
+	release_cpu();
+}
+
+uint16_t jtag430_read_word(uint16_t addr)
+{
+	uint16_t v;
+
+	halt_cpu();
+	set_tclk(0);
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2409); /* word read */
+	ir_shift(IR_ADDR_16BIT);
+	dr_shift16(addr);
+	ir_shift(IR_DATA_TO_ADDR);
+	set_tclk(1);
+	set_tclk(0);
+	v = dr_shift16(0x0000);
+	release_cpu();
+	return v;
+}
+
+static bool fuse_blown(void)
+{
+	for (int i = 0; i < 3; i++) { /* first trial could be wrong */
+		ir_shift(IR_CNTRL_SIG_CAPTURE);
+		if (dr_shift16(0xAAAA) == 0x5555) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int execute_por(void)
+{
+	uint16_t id;
+
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2C01); /* apply reset */
+	dr_shift16(0x2401); /* remove reset */
+	set_tclk(0);
+	set_tclk(1);
+	set_tclk(0);
+	set_tclk(1);
+	set_tclk(0);
+	id = ir_shift(IR_ADDR_CAPTURE);
+	set_tclk(1);
+	write_word(0x0120, 0x5A80); /* WDTCTL: stop the target watchdog */
+	return id == JTAG_ID ? 0 : -EIO;
+}
+
+int jtag430_get_device(uint16_t *dev_id)
+{
+	uint16_t id = 0;
+	int i;
+
+	if (!gpio_is_ready_dt(&tck) || !gpio_is_ready_dt(&tdio)) {
+		return -ENODEV;
+	}
+
+	for (i = 0; i < MAX_ENTRY_TRY; i++) {
+		stop_jtag();
+		id = start_jtag();
+		if (id == JTAG_ID) {
+			break;
+		}
+		LOG_DBG("entry %d: JTAG ID 0x%02x", i, id);
+	}
+	if (i == MAX_ENTRY_TRY) {
+		LOG_ERR("no JTAG ID 0x89 (last read 0x%02x)", id);
+		stop_jtag();
+		return -ENODEV;
+	}
+	if (fuse_blown()) {
+		stop_jtag();
+		return -EACCES;
+	}
+
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2401); /* JTAG mode, read */
+	if (ir_shift(IR_CNTRL_SIG_CAPTURE) != JTAG_ID) {
+		stop_jtag();
+		return -EIO;
+	}
+	for (i = 0; i < 50; i++) { /* wait for CPU sync */
+		if (dr_shift16(0x0000) & 0x0200) {
+			break;
+		}
+	}
+	if (i == 50) {
+		stop_jtag();
+		return -ETIMEDOUT;
+	}
+
+	*dev_id = __builtin_bswap16(jtag430_read_word(0x0FF0));
+
+	if (execute_por()) {
+		stop_jtag();
+		return -EIO;
+	}
+	return 0;
+}
+
+void jtag430_release(void)
+{
+	ir_shift(IR_CNTRL_SIG_16BIT);
+	dr_shift16(0x2C01); /* reset */
+	dr_shift16(0x2401);
+	ir_shift(IR_CNTRL_SIG_RELEASE);
+	stop_jtag();
+}
