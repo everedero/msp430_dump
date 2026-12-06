@@ -10,7 +10,8 @@ Arduino Due.
 It prints the info memory (0x1000–0x10FF) and main flash (0xE000–0xFFFF) as Intel HEX on the
 `zephyr,console` UART.
 
-This is a read-only port of TI SLAU320 Replicator430: no erase, no write, and no fuse blowing.
+This is a port of TI SLAU320 Replicator430, but only for firmware retrieving.
+Erase, write and e-fuse blowing features are not provided.
 
 ## Wiring
 
