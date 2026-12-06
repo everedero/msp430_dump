@@ -1,4 +1,4 @@
-# Zephyr MSP430 dump tool.
+# Zephyr MSP430 dump tool
 
 Reads the flash of an MSP430 with the original CPU core (1xx/2xx/4xx, JTAG ID 0x89,
 e.g. MSP430G2xx) over Spy-Bi-Wire.
@@ -16,8 +16,8 @@ This is a read-only port of TI SLAU320 Replicator430: no erase, no write, and no
 
 | Arduino header | Nucleo-F756ZG | nRF52 DK | Arduino Due | Target            | Pad label (typical) |
 |----------------|---------------|----------|-------------|-------------------|---------------------|
-| D3             | PE13          | P0.16    | PC28        | TEST / SBWTCK     | TEST                |
-| D2             | PF15          | P0.15    | PB25        | RST/NMI / SBWTDIO | TDIO, RST           |
+| D3             | PE13          | P0.14    | PC28        | TEST / SBWTCK     | TEST                |
+| D2             | PF15          | P0.13    | PB25        | RST/NMI / SBWTDIO | TDIO, RST           |
 | 3V3            |               |          |             | DVCC              | VCC                 |
 | GND            |               |          |             | DVSS              | GND                 |
 
