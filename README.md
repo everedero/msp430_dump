@@ -4,14 +4,15 @@ Reads the flash of an MSP430 with the original CPU core (1xx/2xx/4xx, JTAG ID 0x
 e.g. MSP430G2xx) over Spy-Bi-Wire.
 
 It runs on any Zephyr board with two free 3.3 V GPIOs, selected in the devicetree. It was
-tested on a Nucleo-F756ZG. Overlays are provided for the Nucleo-F756ZG, nRF52 DK and
-Arduino Due.
+tested on a Nucleo-F756ZG and an Arduino Due.
 
 It prints the info memory (0x1000–0x10FF) and main flash (0xE000–0xFFFF) as Intel HEX on the
 `zephyr,console` UART.
 
 This is a port of TI SLAU320 Replicator430, but only for firmware retrieving.
 Erase, write and e-fuse blowing features are not provided.
+
+This whole project was vibe-coded, do not use for reference.
 
 ## Wiring
 
