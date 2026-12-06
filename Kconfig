@@ -1,0 +1,11 @@
+config SBW_HALF_PERIOD_NS
+	int "SBW delay per SBWTCK phase, in nanoseconds"
+	range 0 3000
+	default 1000
+	help
+	  Busy-loop delay, calibrated at start-up, inserted in each SBWTCK phase.
+	  SBWTCK must never stay low longer than 7 us; the TDO slot holds it low for
+	  two delays plus a GPIO read. Use 0 on slow MCUs where GPIO calls alone
+	  take about 1 us.
+
+source "Kconfig.zephyr"

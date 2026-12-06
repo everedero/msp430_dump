@@ -22,11 +22,11 @@ LOG_MODULE_REGISTER(jtag430, LOG_LEVEL_INF);
 #define JTAG_ID              0x89
 #define MAX_ENTRY_TRY        7
 
-/* ponytail: busy loop, roughly 1 us per delay at 216 MHz. SBWTCK low must stay < 7 us;
- * measure on a scope and tune with -DSBW_DELAY_LOOPS=n. */
-#ifndef SBW_DELAY_LOOPS
-#define SBW_DELAY_LOOPS 30
-#endif
+BUILD_ASSERT(DT_NODE_HAS_PROP(DT_PATH(zephyr_user), sbwtck_gpios) &&
+	     DT_NODE_HAS_PROP(DT_PATH(zephyr_user), sbwtdio_gpios),
+	     "add sbwtck-gpios and sbwtdio-gpios to zephyr,user in boards/<board>.overlay");
+
+#define SBW_LOW_MAX_NS 7000 /* SBWTCK low longer than this makes the target leave SBW */
 
 static const struct gpio_dt_spec tck = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), sbwtck_gpios);
 static const struct gpio_dt_spec tdio = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), sbwtdio_gpios);
@@ -34,10 +34,19 @@ static const struct gpio_dt_spec tdio = GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), s
 /* Last TCLK level (TCLK = TDI in Run-Test/Idle) */
 static bool tclk_saved = true;
 
+/* Busy-loop count for CONFIG_SBW_HALF_PERIOD_NS, calibrated at start-up. k_busy_wait() is
+ * not used: its call overhead is several us on some MCUs, too coarse for the 7 us limit. */
+static uint32_t dly_loops;
+
 static inline void dly(void)
 {
-	for (volatile int i = SBW_DELAY_LOOPS; i; i--) {
+	for (volatile uint32_t i = dly_loops; i; i--) {
 	}
+}
+
+static uint32_t cycles_to_ns(uint32_t cycles)
+{
+	return (uint32_t)((uint64_t)cycles * NSEC_PER_SEC / sys_clock_hw_cycles_per_sec());
 }
 
 static inline void tck_set(bool v)
@@ -80,6 +89,19 @@ static void slot_tmsldh(void)
 	irq_unlock(key);
 }
 
+/* SBWTCK low phase of a TDO slot: the longest one, so check_timing() measures it */
+static inline bool tdo_low_phase(void)
+{
+	bool v;
+
+	tck_set(0);
+	dly();
+	v = gpio_pin_get_raw(tdio.port, tdio.pin) > 0;
+	dly();
+	tck_set(1);
+	return v;
+}
+
 /* TDO slot: the target drives SBWTDIO while SBWTCK is low */
 static bool slot_tdo(void)
 {
@@ -89,11 +111,7 @@ static bool slot_tdo(void)
 	dly();
 	unsigned int key = irq_lock();
 
-	tck_set(0);
-	dly();
-	v = gpio_pin_get_raw(tdio.port, tdio.pin) > 0;
-	dly();
-	tck_set(1);
+	v = tdo_low_phase();
 	irq_unlock(key);
 	gpio_pin_configure_dt(&tdio, GPIO_OUTPUT); /* keeps the last written level */
 	return v;
@@ -193,11 +211,45 @@ static void entry_sequence(void)
 	unsigned int key = irq_lock();
 
 	tck_set(0); /* TEST low for ~1 us selects SBW instead of 4-wire JTAG */
-	k_busy_wait(1);
+	dly();
 	tck_set(1);
 	irq_unlock(key);
 	k_busy_wait(60);
 	k_msleep(5);
+}
+
+/* Calibrate dly(), then time the TDO-slot low phase against the 7 us SBW limit.
+ * RST (SBWTDIO) stays high, so the running target is not disturbed; start_jtag() resets
+ * the TEST logic afterwards. */
+static int check_timing(void)
+{
+	unsigned int key = irq_lock();
+	uint32_t t0 = k_cycle_get_32();
+
+	dly_loops = 100000;
+	dly();
+	uint32_t ns = cycles_to_ns(k_cycle_get_32() - t0);
+
+	dly_loops = ns ? (uint32_t)((uint64_t)CONFIG_SBW_HALF_PERIOD_NS * 100000U / ns) : 0;
+	irq_unlock(key);
+
+	drive_pins();
+	key = irq_lock();
+	t0 = k_cycle_get_32();
+	for (int i = 0; i < 1000; i++) {
+		(void)tdo_low_phase();
+	}
+	ns = cycles_to_ns(k_cycle_get_32() - t0) / 1000;
+	irq_unlock(key);
+	release_pins();
+
+	LOG_INF("SBWTCK low phase %u ns (%u delay loops)", ns, dly_loops);
+	if (ns >= SBW_LOW_MAX_NS) {
+		LOG_ERR("too slow for SBW (< %u ns needed): lower CONFIG_SBW_HALF_PERIOD_NS",
+			SBW_LOW_MAX_NS);
+		return -ETIME;
+	}
+	return 0;
 }
 
 static uint16_t start_jtag(void)
@@ -321,6 +373,9 @@ int jtag430_get_device(uint16_t *dev_id)
 
 	if (!gpio_is_ready_dt(&tck) || !gpio_is_ready_dt(&tdio)) {
 		return -ENODEV;
+	}
+	if (check_timing()) {
+		return -ETIME;
 	}
 
 	for (i = 0; i < MAX_ENTRY_TRY; i++) {

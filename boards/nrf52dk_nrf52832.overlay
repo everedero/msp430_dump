@@ -1,0 +1,9 @@
+#include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
+
+/ {
+	zephyr,user {
+		/* D3 (P0.16) -> target TEST/SBWTCK, D2 (P0.15) -> target RST/SBWTDIO */
+		sbwtck-gpios = <&arduino_header ARDUINO_HEADER_R3_D3 GPIO_ACTIVE_HIGH>;
+		sbwtdio-gpios = <&arduino_header ARDUINO_HEADER_R3_D2 GPIO_ACTIVE_HIGH>;
+	};
+};

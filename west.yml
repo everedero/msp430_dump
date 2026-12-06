@@ -10,4 +10,7 @@ manifest:
       import:
         name-allowlist:
           - cmsis_6
+          - cmsis
+          - hal_atmel
+          - hal_nordic
           - hal_stm32

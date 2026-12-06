@@ -1,44 +1,69 @@
-# msp430_sbw_dump
+# Zephyr MSP430 dump tool.
 
 Reads the flash of an MSP430 with the original CPU core (1xx/2xx/4xx, JTAG ID 0x89,
-e.g. MSP430G2xx) over Spy-Bi-Wire. It runs on a Nucleo-F756ZG under Zephyr v4.4 and prints
-the info memory (0x1000–0x10FF) and main flash (0xE000–0xFFFF) as Intel HEX on the
-ST-Link virtual COM port.
+e.g. MSP430G2xx) over Spy-Bi-Wire.
+
+It runs on any Zephyr board with two free 3.3 V GPIOs, selected in the devicetree. It was
+tested on a Nucleo-F756ZG. Overlays are provided for the Nucleo-F756ZG, nRF52 DK and
+Arduino Due.
+
+It prints the info memory (0x1000–0x10FF) and main flash (0xE000–0xFFFF) as Intel HEX on the
+`zephyr,console` UART.
 
 This is a read-only port of TI SLAU320 Replicator430: no erase, no write, and no fuse blowing.
 
 ## Wiring
 
-| Nucleo-F756ZG     | Target                 | Pad label (typical) |
-|-------------------|------------------------|---------------------|
-| D3 (PE13)         | TEST / SBWTCK          | TEST                |
-| D2 (PF15)         | RST/NMI / SBWTDIO      | TDIO, RST           |
-| 3V3               | DVCC                   | VCC                 |
-| GND               | DVSS                   | GND                 |
+| Arduino header | Nucleo-F756ZG | nRF52 DK | Arduino Due | Target            | Pad label (typical) |
+|----------------|---------------|----------|-------------|-------------------|---------------------|
+| D3             | PE13          | P0.16    | PC28        | TEST / SBWTCK     | TEST                |
+| D2             | PF15          | P0.15    | PB25        | RST/NMI / SBWTDIO | TDIO, RST           |
+| 3V3            |               |          |             | DVCC              | VCC                 |
+| GND            |               |          |             | DVSS              | GND                 |
 
-- Power the target from the Nucleo's 3V3 only. Remove the target's battery or USB/charge
+- Power the target from the probe board's 3V3 only. Remove the target's battery or USB/charge
   supply so it is not powered from two sources. If the target must keep its own supply,
   connect only TEST, RST and GND, and add about 1 kΩ in series on TEST and RST when its
   VCC is below 3.3 V.
 - SBW fails if RST has a capacitor larger than about 2.2 nF. Remove it if needed.
-- To move the pins, edit `boards/nucleo_f756zg.overlay`.
+- The probe GPIOs must be 3.3 V. A 5 V MCU needs a level shifter, since the target is
+  1.8–3.6 V.
+
+## Porting to another board
+
+Add `boards/<board>.overlay` naming the two pins. Any GPIO controller works:
+
+```dts
+/ {
+	zephyr,user {
+		sbwtck-gpios = <&gpio0 16 GPIO_ACTIVE_HIGH>;  /* -> target TEST */
+		sbwtdio-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>; /* -> target RST */
+	};
+};
+```
+
+On boards with an `arduino_header` node, `<&arduino_header ARDUINO_HEADER_R3_D3 0>` also works
+(see the nRF52 DK overlay). Extra flags such as `GPIO_PULL_UP` on SBWTDIO are applied as given.
+Without the overlay, the build stops with "add sbwtck-gpios and sbwtdio-gpios to zephyr,user".
+The board also needs a `zephyr,console` UART that supports polling (USB CDC ACM is fine), and
+its HAL module in `west.yml`.
 
 ## Build and flash
 
 This app lives in the `zephyr_workspace` forest and builds against its shared Zephyr checkout
 (v4.4). To make it the active manifest: `west config manifest.path msp430_sbw_dump && west update`.
-Building does not require switching manifests. From the workspace root:
+Boards whose HAL is already checked out at the right revision (STM32, Atmel) build without switching. Others, e.g. nRF52 DK, need this manifest active so `west update` fetches the pinned HAL. From the workspace root (`-b nrf52dk/nrf52832` or `-b arduino_due` for the other boards):
 
 ```bash
 source ~/zephyrproject/.venv/bin/activate
 ZEPHYR_BASE=$PWD/zephyr west build -p -b nucleo_f756zg msp430_sbw_dump \
     -- -DPython3_EXECUTABLE=$VIRTUAL_ENV/bin/python3
-west flash -r openocd                       # or the default runner, if STM32CubeProgrammer is installed
+west flash -r openocd   # Nucleo without STM32CubeProgrammer; plain `west flash` elsewhere
 ```
 
 ## Capture a dump
 
-The dump runs once at boot and takes about 25 s. Start capturing, then reset the Nucleo
+The dump runs once at boot and takes about 25 s. Start capturing, then reset the probe board
 (press its reset button, or reflash):
 
 ```bash
@@ -66,12 +91,19 @@ Error messages:
 | `no JTAG ID 0x89 (last read 0xff)` | SBWTDIO floats high: no target, or TEST not connected   |
 | `no JTAG ID 0x89 (last read 0x00)` | SBWTDIO held low: target unpowered, or TEST/RST swapped |
 | `JTAG fuse blown`               | flash cannot be read over JTAG/SBW                          |
+| `too slow for SBW`              | the board cannot keep SBWTCK low < 7 µs; see Tuning          |
 
 ## Tuning
 
-`SBW_DELAY_LOOPS` in `src/jtag430.c` (default 30, about 1 µs at 216 MHz) sets the SBW
-half-period. SBWTCK must never stay low longer than 7 µs, or the target leaves SBW mode.
-IRQs are locked across each low phase for this reason. Check it with a logic analyser
-on D3 and edit the define if needed.
+`CONFIG_SBW_HALF_PERIOD_NS` (default 1000, range 0–3000) is the delay in each SBWTCK phase. It is a busy loop calibrated against the cycle counter at start-up, because `k_busy_wait` costs several µs on some MCUs.
+SBWTCK must never stay low longer than 7 µs, or the target leaves SBW mode. IRQs are locked
+across each low phase for this reason. Set it per board in `boards/<board>.conf`, or pass
+`-DCONFIG_SBW_HALF_PERIOD_NS=0` after `--`. Use 0 on slow MCUs, where GPIO calls alone take
+about 1 µs.
+
+At start-up the probe calibrates the delay loop, then times 1000 SBWTCK low phases of the
+longest (TDO) slot, and logs `SBWTCK low phase N ns`. If that reaches 7 µs, it stops with
+`too slow for SBW` before touching the target. Lower the delay, or use a faster GPIO driver.
+A logic analyser on SBWTCK gives the exact timing.
 
 To dump a part with more flash, extend `regions[]` in `src/main.c`.
